@@ -227,12 +227,13 @@
     var p = {};
     queue.forEach(function(x){ if (batchOf(x.box) === cfg.box) p[x.code] = (p[x.code]||0) + 1; });
     for (var id in inflight) { var c = inflight[id]; p[c] = (p[c]||0) + 1; }
+    undoQ.forEach(function(x){ if (batchOf(x.box) === cfg.box) p[x.code] = (p[x.code]||0) - 1; });
     return p;
   }
   function counts(){
     var p = pendingCounts(), out = {};
     for (var k in server) out[k] = server[k];
-    for (var k2 in p) out[k2] = (out[k2]||0) + p[k2];
+    for (var k2 in p) out[k2] = Math.max(0, (out[k2]||0) + p[k2]);
     return out;
   }
 
@@ -248,6 +249,7 @@
     el.innerHTML = "📦 箱 " + esc(cfg.sub) + "　" + n + " 枚<small>" + (others ? "ほかの箱　" + esc(others) : "このまとまりの最初の箱") + "</small>";
   }
   var inflightBox = {};
+  var undoQ = [];          // 画面では消した・まだ送れていない取り消し {box, code}
 
   // その箱に入れた品番ごとの枚数（記録済み＋未送信＋送信中）
   function contents(b){
@@ -255,6 +257,7 @@
     for (var k in s) o[k] = s[k];
     queue.forEach(function(x){ if (x.box === b) o[x.code] = (o[x.code]||0) + 1; });
     for (var id in inflight) if (inflightBox[id] === b) o[inflight[id]] = (o[inflight[id]]||0) + 1;
+    undoQ.forEach(function(x){ if (x.box === b && o[x.code]) o[x.code]--; });
     return o;
   }
   function sum(o){ var n = 0; for (var k in o) n += o[k]; return n; }
@@ -595,14 +598,27 @@
   });
 
   // 今の箱からその品番を1枚消す（未送信ならその場で、送信済みならスキャンタブの一番下の1行を消す）
+  // 押したらすぐ画面から1枚減らし、送るのは裏で1件ずつ（1件3〜4秒かかるため・2026-11-28）
   function removeOne(code){
     var box = curBox(), qi = -1;
+    if (!(contents(box)[code] > 0)) return;
     queue.forEach(function(x, i){ if (x.box === box && x.code === code) qi = i; });
     if (qi >= 0) { queue.splice(qi, 1); saveQueue(); render(); msg(code + " を1枚消しました", "info"); return; }
-    post({ t: cfg.token, who: cfg.who, a: "undo", box: box, code: code }).then(function(res){
-      if (res && res.ok) { takeCounts(res, box); render(); msg(code + " を1枚消しました（箱 " + box + "）", "info"); }
-      else msg((res && ERR[res.error]) || "消せませんでした（" + ((res && res.error) || "?") + "）", "err");
-    }).catch(function(){ msg("電波が届かず消せませんでした。もう一度押してください。", "err"); });
+    undoQ.push({ box: box, code: code });
+    render(); msg(code + " を1枚消しました（箱 " + box + "）", "info");
+    pumpUndo();
+  }
+  var undoBusy = false;
+  function pumpUndo(){
+    if (undoBusy || !undoQ.length) return;
+    undoBusy = true;
+    var x = undoQ[0];
+    var done = function(){ undoQ.shift(); undoBusy = false; render(); pumpUndo(); };
+    post({ t: cfg.token, who: cfg.who, a: "undo", box: x.box, code: x.code }).then(function(res){
+      if (res && res.ok) takeCounts(res, x.box);
+      else msg(x.code + " を消せませんでした（" + ((res && ERR[res.error]) || (res && res.error) || "?") + "）。表示を戻しました", "err");
+      done();
+    }).catch(function(){ msg("電波が届かず " + x.code + " を消せませんでした。表示を戻したので、もう一度消してください。", "err"); done(); });
   }
   Array.prototype.forEach.call(document.querySelectorAll(".tabs button"), function(b){
     b.addEventListener("click", function(){
