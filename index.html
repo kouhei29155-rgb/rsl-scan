@@ -140,6 +140,7 @@
     <div class="tabs">
       <button data-f="box" class="on">この箱の中身</button>
       <button data-f="all">便ぜんぶ</button>
+      <button data-f="check">納品前の確認</button>
     </div>
     <div class="hint" id="hint">消すときは、行を左にずらす</div>
     <div id="list"></div>
@@ -273,6 +274,7 @@
     $("sAll").textContent = sum(all);
     $("sBoxes").textContent = Object.keys(names).length;
 
+    if (filter === "check") { renderCheck(all); return; }
     var src = filter === "all" ? all : mine, rows = [];
     for (var k in src) if (src[k]) rows.push({ code:k, n:src[k], p:planBy[k] });
     rows.sort(function(a,b){
@@ -290,6 +292,36 @@
                     + (cfg.box ? "まだ入れていません" : "箱のQRを読むと、ここに中身が出ます") + '</div>';
     $("hint").classList.toggle("hide", !(canDel && rows.length));
     $("list").innerHTML = html;
+  }
+
+  // 納品前の確認：データタブの予定と、台帳（箱の中身）の便ぜんぶの枚数を突き合わせる（2026-11-28）
+  function renderCheck(all){
+    $("hint").classList.add("hide");
+    if (!cfg.box) { $("list").innerHTML = '<div class="sub" style="text-align:center;padding:16px;color:var(--muted)">箱のQRを読むと、ここで確認できます</div>'; return; }
+    var rows = [], planTotal = 0, readTotal = 0;
+    plan.forEach(function(p){
+      if (!(p.plan > 0)) return;
+      var n = all[p.code] || 0;
+      planTotal += p.plan; readTotal += n;
+      if (n !== p.plan) rows.push({ code:p.code, p:p, n:n, d:n - p.plan });
+    });
+    for (var k in all) if (all[k] && !(planBy[k] && planBy[k].plan > 0)) { readTotal += all[k]; rows.push({ code:k, p:planBy[k], n:all[k], d:all[k], extra:true }); }
+    var rank = function(r){ return r.extra ? 0 : (r.d > 0 ? 1 : 2); };
+    rows.sort(function(a,b){ return (rank(a)-rank(b)) || String(a.p ? a.p.oya : "").localeCompare(String(b.p ? b.p.oya : "")) || String(a.code).localeCompare(String(b.code)); });
+    var nShort = rows.filter(function(r){ return !r.extra && r.d < 0; }).length, nOver = rows.length - nShort;
+    var head = rows.length
+      ? '<div class="msg show ' + (nOver ? 'err' : 'info') + '" style="margin:0 0 8px">便 ' + esc(cfg.box) + '：予定 ' + planTotal + ' 枚／読んだ ' + readTotal + ' 枚<br>'
+        + (nShort ? '読み忘れ・足りない ' + nShort + ' 種類' : '') + (nShort && nOver ? '　' : '') + (nOver ? '多い・予定外 ' + nOver + ' 種類' : '') + '</div>'
+      : '<div class="done">✅ 便 ' + esc(cfg.box) + '：予定どおり ' + planTotal + ' 枚そろいました</div>';
+    var html = "";
+    rows.forEach(function(r){
+      var tag = r.extra ? "予定外" : (r.d < 0 ? "あと " + (-r.d) : "+" + r.d + " 多い");
+      var cls = r.extra || r.d > 0 ? "ng" : "warn";
+      html += '<div class="sw' + (cls === "ng" ? " ng" : "") + '"><div class="fg"><div><b>' + esc(r.code) + '</b> ' + esc(r.p ? r.p.oya : "")
+            + '<div class="sub">' + esc(r.p ? r.p.opt : "この便にない番号") + '</div></div>'
+            + '<div class="cnt ' + cls + '">' + r.n + ' / ' + (r.p ? r.p.plan : 0) + '<br><small>' + tag + '</small></div></div></div>';
+    });
+    $("list").innerHTML = head + html;
   }
 
   // ── 音 ──────────────────
