@@ -73,6 +73,17 @@
   .boxnow{font-size:26px;font-weight:800;text-align:center;padding:10px;border-radius:12px;background:#dbeafe;color:#0b2a66;margin-bottom:10px}
   .boxnow.none{background:#fee2e2;color:#7f1d1d;font-size:18px}
   .boxnow small{display:block;font-size:13px;font-weight:600;margin-top:2px}
+  /* 一覧：左にフリックで「1枚消す」（iPhoneのメールと同じ動き） */
+  .sw{position:relative;overflow:hidden;border-bottom:1px solid var(--line)}
+  .sw .del{position:absolute;right:0;top:0;bottom:0;width:96px;background:#dc2626;color:#fff;border:0;border-radius:0;
+    margin:0;padding:0;font-size:15px;font-weight:700;display:flex;align-items:center;justify-content:center}
+  .sw .fg{position:relative;background:var(--bg);display:flex;justify-content:space-between;align-items:center;gap:8px;
+    padding:10px 4px;font-size:13px;transition:transform .2s;touch-action:pan-y;user-select:none;-webkit-user-select:none}
+  .sw .fg.drag{transition:none}
+  .sw .sub{font-size:11px;color:var(--muted);word-break:break-all}
+  .sw.ng .fg{background:#2a1215}
+  .sw .cnt{white-space:nowrap;font-weight:700;font-size:15px}
+  .hint{font-size:11px;color:var(--muted);text-align:right;margin:2px 0 4px}
   #cwrap{position:absolute;left:0;right:0;bottom:0;height:8px;background:rgba(0,0,0,.15)}
   #cbar{height:100%;width:100%;background:rgba(0,0,0,.45)}
 </style>
@@ -123,16 +134,15 @@
       <button class="sub small" id="manualGo" style="width:38%">追加</button>
     </div>
     <div class="row" style="margin-top:8px">
-      <button class="sub small" id="undo">1件取り消し</button>
-      <button class="sub small" id="pause">一時停止</button>
-      <button class="sub small" id="reload">最新にする</button>
+      <button class="sub small" id="reload">最新にする（ほかのスマホで読んだ分も出す）</button>
     </div>
 
     <div class="tabs">
       <button data-f="box" class="on">この箱の中身</button>
       <button data-f="all">便ぜんぶ</button>
     </div>
-    <table><tbody id="list"></tbody></table>
+    <div class="hint" id="hint">消すときは、行を左にずらす</div>
+    <div id="list"></div>
   </section>
 </div>
 
@@ -265,14 +275,17 @@
     rows.sort(function(a,b){
       return String(a.p ? a.p.oya : "~").localeCompare(String(b.p ? b.p.oya : "~")) || String(a.code).localeCompare(String(b.code));
     });
-    var html = "";
+    var canDel = filter !== "all" && !!cfg.box, html = "";
     rows.forEach(function(r){
-      html += '<tr class="' + (r.p ? "" : "ng") + '"><td><b>' + esc(r.code) + '</b> ' + esc(r.p ? r.p.oya : "")
-            + '<div class="sub">' + esc(r.p ? r.p.opt : "この便にない番号") + '</div></td>'
-            + '<td class="n"><b>' + r.n + ' 枚</b></td></tr>';
+      html += '<div class="sw' + (r.p ? "" : " ng") + '" data-code="' + esc(r.code) + '">'
+            + (canDel ? '<button class="del" data-del="' + esc(r.code) + '">1枚消す</button>' : '')
+            + '<div class="fg"><div><b>' + esc(r.code) + '</b> ' + esc(r.p ? r.p.oya : "")
+            + '<div class="sub">' + esc(r.p ? r.p.opt : "この便にない番号") + '</div></div>'
+            + '<div class="cnt">' + r.n + ' 枚</div></div></div>';
     });
-    if (!html) html = '<tr><td class="sub" style="text-align:center;padding:16px">'
-                    + (cfg.box ? "まだ入れていません" : "箱のQRを読むと、ここに中身が出ます") + '</td></tr>';
+    if (!html) html = '<div class="sub" style="text-align:center;padding:16px;color:var(--muted)">'
+                    + (cfg.box ? "まだ入れていません" : "箱のQRを読むと、ここに中身が出ます") + '</div>';
+    $("hint").classList.toggle("hide", !(canDel && rows.length));
     $("list").innerHTML = html;
   }
 
@@ -543,16 +556,54 @@
     accept(v);
   });
   $("manual").addEventListener("keydown", function(e){ if (e.key === "Enter") $("manualGo").click(); });
-  $("undo").addEventListener("click", undoLast);
   $("reload").addEventListener("click", function(){
     loadPlan().then(function(){ render(); msg("最新にしました（ほかの端末で読んだ分も入っています）", "info"); })
       .catch(function(e){ msg(ERR[e.message] || "読み込めませんでした", "err"); });
   });
-  $("pause").addEventListener("click", function(){
-    if (!scanner) return;
-    if (!userPaused) { try { scanner.pause(true); } catch(e){} paused = true; userPaused = true; $("pause").textContent = "再開"; }
-    else { try { scanner.resume(); } catch(e){} paused = false; userPaused = false; $("pause").textContent = "一時停止"; }
+  // ── 一覧を左にずらして「1枚消す」 ──
+  var sw = null;   // {el, x0, y0, dx, horiz}
+  function closeAll(except){
+    Array.prototype.forEach.call(document.querySelectorAll(".sw .fg"), function(f){ if (f !== except) f.style.transform = ""; });
+  }
+  $("list").addEventListener("pointerdown", function(e){
+    var fg = e.target.closest && e.target.closest(".fg");
+    if (!fg || !fg.parentNode.querySelector(".del")) return;
+    var open = /-96px/.test(fg.style.transform);
+    sw = { el: fg, x0: e.clientX - (open ? -96 : 0), y0: e.clientY, dx: open ? -96 : 0, horiz: null };
   });
+  $("list").addEventListener("pointermove", function(e){
+    if (!sw) return;
+    var dx = e.clientX - sw.x0, dy = e.clientY - sw.y0;
+    if (sw.horiz === null && (Math.abs(dx) > 8 || Math.abs(dy) > 8)) sw.horiz = Math.abs(dx) > Math.abs(dy);
+    if (!sw.horiz) return;
+    sw.dx = Math.max(-120, Math.min(0, dx));
+    sw.el.classList.add("drag");
+    sw.el.style.transform = "translateX(" + sw.dx + "px)";
+  });
+  function endSwipe(){
+    if (!sw) return;
+    sw.el.classList.remove("drag");
+    if (sw.horiz) { sw.el.style.transform = sw.dx < -48 ? "translateX(-96px)" : ""; if (sw.dx < -48) closeAll(sw.el); }
+    else if (!/-96px/.test(sw.el.style.transform)) closeAll(null);
+    sw = null;
+  }
+  $("list").addEventListener("pointerup", endSwipe);
+  $("list").addEventListener("pointercancel", endSwipe);
+  $("list").addEventListener("click", function(e){
+    var b = e.target.closest && e.target.closest("[data-del]");
+    if (b) removeOne(b.getAttribute("data-del"));
+  });
+
+  // 今の箱からその品番を1枚消す（未送信ならその場で、送信済みならスキャンタブの一番下の1行を消す）
+  function removeOne(code){
+    var box = curBox(), qi = -1;
+    queue.forEach(function(x, i){ if (x.box === box && x.code === code) qi = i; });
+    if (qi >= 0) { queue.splice(qi, 1); saveQueue(); render(); msg(code + " を1枚消しました", "info"); return; }
+    post({ t: cfg.token, who: cfg.who, a: "undo", box: box, code: code }).then(function(res){
+      if (res && res.ok) { takeCounts(res, box); render(); msg(code + " を1枚消しました（箱 " + box + "）", "info"); }
+      else msg((res && ERR[res.error]) || "消せませんでした（" + ((res && res.error) || "?") + "）", "err");
+    }).catch(function(){ msg("電波が届かず消せませんでした。もう一度押してください。", "err"); });
+  }
   Array.prototype.forEach.call(document.querySelectorAll(".tabs button"), function(b){
     b.addEventListener("click", function(){
       filter = b.getAttribute("data-f");
