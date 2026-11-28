@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#1f2937">
-<title>RSL納品 バーコード照合</title>
+<title>バーコード照合</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><text y='14' font-size='14'>📦</text></svg>">
 <style>
   :root{
@@ -90,28 +90,12 @@
 <div class="wrap">
 
   <!-- ── 設定 ───────────────────────── -->
-  <section id="setup">
-    <h1>📦 RSL納品 バーコード照合</h1>
+  <section id="setup" class="hide">
+    <h1>📦 バーコード照合</h1>
     <div class="card">
-      <label>箱番号（「データ」タブの箱番号。箱QRを使うときは 54 だけ入れて、あとは箱のQRを読む）</label>
-      <input id="box" type="text" inputmode="numeric" placeholder="例：63　／　63-1" autocomplete="off">
-      <label>担当者名</label>
-      <select id="who">
-        <option value="">選んでください</option>
-        <option value="由美">由美</option>
-        <option value="加代">加代</option>
-        <option value="交併">交併</option>
-      </select>
-      <label>合言葉</label>
-      <input id="token" type="password" inputmode="numeric" placeholder="数字の合言葉" autocomplete="off">
-      <label>1枚読んでから次を受け付けるまでの待ち時間</label>
-      <select id="wait">
-        <option value="1000">1.0 秒</option>
-        <option value="1500" selected>1.5 秒（おすすめ）</option>
-        <option value="2000">2.0 秒</option>
-      </select>
-      <button id="go">予定を読み込んで開始</button>
-      <div class="msg info show">合言葉と担当者名はこの端末にだけ保存されます。次回からは箱番号を変えるだけです。</div>
+      <label>合言葉（この端末で最初の1回だけ）</label>
+      <input id="token" type="password" inputmode="numeric" placeholder="数字" autocomplete="off">
+      <button id="go">開始</button>
       <div class="msg" id="msg0"></div>
     </div>
   </section>
@@ -151,14 +135,7 @@
       <button data-f="ok">そろった</button>
     </div>
     <table><tbody id="list"></tbody></table>
-
-    <button class="sub" id="reset" style="margin-top:16px">箱を変える（設定に戻る）</button>
   </section>
-
-  <div class="foot">
-    願い株式会社 内部用<br>
-    読んだ番号は「RSL用バーコード作成ファイル」のスキャンタブに入ります
-  </div>
 </div>
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/html5-qrcode/2.3.8/html5-qrcode.min.js"></script>
@@ -196,13 +173,18 @@
   // ── 保存 ───────────────
   try {
     var saved = JSON.parse(localStorage.getItem(LS) || "{}");
-    cfg.who = saved.who || ""; cfg.token = saved.token || "";
-    cfg.box = saved.box || ""; cfg.wait = saved.wait || 1500;
+    cfg.token = saved.token || "";
+    cfg.box = saved.box || ""; cfg.sub = saved.sub || "";
   } catch(e){}
+  cfg.who = "スマホ"; cfg.wait = 1500;
+  // 合言葉はリンクの # の後ろで渡す（#k=数字）。サーバーにもGitHubにも残らない。読んだらアドレスから消す
+  try {
+    var hk = (location.hash.match(/[#&]k=([0-9A-Za-z]+)/) || [])[1];
+    if (hk) { cfg.token = hk; window.history.replaceState(null, "", location.pathname + location.search); }
+  } catch(e){}
+  if (!/^[0-9]{1,4}$/.test(cfg.box)) { cfg.box = ""; cfg.sub = ""; }
   try { queue = JSON.parse(localStorage.getItem(LS+".q") || "[]"); } catch(e){ queue = []; }
   queue = queue.filter(function(x){ return x && typeof x === "object" && x.code; });
-  $("who").value = cfg.who; $("token").value = cfg.token;
-  $("box").value = cfg.box; $("wait").value = String(cfg.wait);
 
   function saveCfg(){ try { localStorage.setItem(LS, JSON.stringify(cfg)); } catch(e){} }
   function saveQueue(){
@@ -225,7 +207,7 @@
     });
   }
   var ERR = {
-    bad_token: "合言葉が違います。設定に戻って入れ直してください。",
+    bad_token: "合言葉が違います。交併さんに新しいリンクをもらってください。",
     closed: "スキャンタブの「スマホ受付」が OFF です。交併さんに ON にしてもらってください。",
     rate_limit: "受付の上限に達しました。しばらく待ってください。",
     bad_box: "箱番号は数字で入れてください。"
@@ -248,6 +230,7 @@
   // ── 表 ──────────────────
   function renderBox(){
     var el = $("boxNow");
+    if (!cfg.box) { el.className = "boxnow none"; el.innerHTML = "📦 まず箱のQRを読んでください<small>読むと、その便の予定が出ます</small>"; return; }
     if (!cfg.sub) { el.className = "boxnow none"; el.innerHTML = "箱のQRを読んでください<small>読むまでの商品は箱番号なし（まとまり " + esc(cfg.box) + "）で記録します</small>"; return; }
     var n = boxes[cfg.sub] || 0;
     queue.forEach(function(x){ if (x.box === cfg.sub) n++; });
@@ -416,18 +399,31 @@
       render();
     };
     if (batch === cfg.box) { go(); return; }
-    var old = cfg.box;
+    var old = cfg.box, oldSub = cfg.sub;
+    var back = function(){
+      cfg.box = old; cfg.sub = oldSub;
+      if (old) loadPlan().then(render, function(){}); else { plan = []; planBy = {}; server = {}; boxes = {}; render(); }
+    };
     cfg.box = batch;
     loadPlan().then(function(){
-      if (!plan.length) { cfg.box = old; loadPlan().then(render); beep("r");
-        holdScreen("r", "✕", "箱 " + sub, "まとまり " + batch + " の予定がデータタブにありません", "箱のQRを確かめてください", 2500); return; }
-      go(); msg("まとまり " + batch + " の予定に切り替えました", "info");
-    }).catch(function(e){ console.error("switchBox", e); cfg.box = old; msg(ERR[e.message] || "予定を読み込めませんでした", "err"); });
+      if (!plan.length) { back(); beep("r");
+        holdScreen("r", "✕", "箱 " + sub, "この便（" + batch + "）の予定がまだ入っていません", "交併さんに確認してください", 2500); return; }
+      go(); msg("便 " + batch + " の予定を読み込みました", "info");
+    }).catch(function(e){
+      console.error("switchBox", e); back();
+      if (e.message === "bad_token") { needToken(); return; }
+      msg(ERR[e.message] || "予定を読み込めませんでした。電波を確かめて、もう一度箱のQRを読んでください", "err");
+    });
   }
 
   function accept(raw){
     var bq = String(raw).trim().match(/^BOX-([0-9]{1,4})-([0-9]{1,3})$/i);
     if (bq) { var b = String(Number(bq[1])); switchBox(b, b + "-" + Number(bq[2])); return; }
+    if (!cfg.box) {
+      beep("r");
+      holdScreen("r", "📦", "先に箱のQR", "商品の前に、箱に貼ったQRを読んでください", "", 2000);
+      return;
+    }
     var code = String(raw).replace(/^\*|\*$/g, "").trim();   // CODE39の * が付いて来ても外す
     if (!/^[0-9]{1,5}$/.test(code)) {
       beep("r");
@@ -515,38 +511,48 @@
   }
 
   // ── 画面 ────────────────
-  $("go").addEventListener("click", function(){
-    cfg.who = $("who").value.trim();
-    cfg.token = $("token").value.trim();
-    var bin = String($("box").value.trim()).replace(/^0+/, "").replace(/[ー－―]/g, "-");
-    var bm = bin.match(/^([0-9]{1,4})(?:-([0-9]{1,3}))?$/);
-    cfg.wait = Number($("wait").value) || 1500;
-    if (!bm) { msg("箱番号は 54 か 54-1 の形で入れてください", "err", "msg0"); return; }
-    cfg.box = bm[1]; cfg.sub = bm[2] ? bm[1] + "-" + Number(bm[2]) : "";
-    if (!cfg.who) { msg("担当者名を選んでください", "err", "msg0"); return; }
-    if (!cfg.token) { msg("合言葉を入れてください", "err", "msg0"); return; }
-    COOLDOWN = cfg.wait; saveCfg();
-
-    // iPhoneは画面を触った瞬間でないと音を出せないので、ここで起こす
+  // iPhoneは画面を触った瞬間でないと音を出せないので、最初に触ったときに起こす
+  function unlockAudio(){
+    if (actx) return;
     try {
       actx = new (window.AudioContext || window.webkitAudioContext)();
       var o = actx.createOscillator(), g = actx.createGain();
       o.connect(g); g.connect(actx.destination); g.gain.value = 0.0001; o.start(); o.stop(actx.currentTime + 0.02);
     } catch(e){}
+  }
+  document.addEventListener("pointerdown", unlockAudio);
+  document.addEventListener("touchstart", unlockAudio);
 
-    $("go").disabled = true; $("go").textContent = "予定を読み込み中…";
-    msg("", "", "msg0");
-    loadPlan().then(function(){
-      if (!plan.length) { msg("箱 " + cfg.box + " の予定がデータタブにありません。箱番号を確かめてください。", "err", "msg0"); return; }
-      history = [];
-      $("boxLabel").textContent = curBox();
-      $("setup").classList.add("hide");
-      $("scan").classList.remove("hide");
-      saveQueue(); render(); start(); flushQueue();
-    }).catch(function(e){
-      msg(ERR[e.message] || ("予定を読み込めませんでした（" + e.message + "）"), "err", "msg0");
-    }).then(function(){ $("go").disabled = false; $("go").textContent = "予定を読み込んで開始"; });
+  function needToken(){
+    stopCam();
+    $("scan").classList.add("hide");
+    $("setup").classList.remove("hide");
+    if (cfg.token) msg("合言葉が違います。入れ直してください。", "err", "msg0");
+  }
+
+  // 開いたらすぐ読み取り開始。前回の箱があればその続きから
+  function boot(){
+    if (!cfg.token) { needToken(); return; }
+    COOLDOWN = cfg.wait; saveCfg();
+    $("setup").classList.add("hide");
+    $("scan").classList.remove("hide");
+    $("boxLabel").textContent = curBox();
+    saveQueue(); render(); start();
+    if (!cfg.box) { flushQueue(); return; }
+    loadPlan().then(function(){ render(); flushQueue(); }).catch(function(e){
+      if (e.message === "bad_token") { needToken(); return; }
+      msg(ERR[e.message] || "予定を読み込めませんでした。電波を確かめて「最新にする」を押してください", "err");
+    });
+  }
+
+  $("go").addEventListener("click", function(){
+    unlockAudio();
+    var t = $("token").value.trim();
+    if (!t) { msg("合言葉を入れてください", "err", "msg0"); return; }
+    cfg.token = t; msg("", "", "msg0");
+    boot();
   });
+  $("token").addEventListener("keydown", function(e){ if (e.key === "Enter") $("go").click(); });
 
   $("manualGo").addEventListener("click", function(){
     var v = $("manual").value.trim();
@@ -572,16 +578,10 @@
       render();
     });
   });
-  $("reset").addEventListener("click", function(){
-    stopCam();
-    $("scan").classList.add("hide");
-    $("setup").classList.remove("hide");
-  });
-
   window.addEventListener("online", flushQueue);
   document.addEventListener("visibilitychange", function(){ if (!document.hidden) flushQueue(); });
   setInterval(function(){ if (queue.length) flushQueue(); }, 15000);
-  saveQueue();
+  boot();
 
   // 試験用の入口（模擬サーバーでの動作確認に使う）
   window.__scanTest = { accept: accept, counts: counts, plan: function(){ return plan; } };
