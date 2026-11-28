@@ -104,11 +104,10 @@
   <section id="scan" class="hide">
     <div class="boxnow none" id="boxNow">箱のQRを読んでください<small>読むまでの商品は箱番号なし（まとまり全体）で記録します</small></div>
     <div class="stats">
-      <div class="stat"><b id="sRead">0</b><span>読取 / <span id="sPlan">0</span> 枚</span></div>
-      <div class="stat"><b id="sShort" class="warn">0</b><span>足りない 種類</span></div>
-      <div class="stat"><b id="sOver" class="ng">0</b><span>多い・予定外</span></div>
+      <div class="stat"><b id="sBox">0</b><span>この箱 枚</span></div>
+      <div class="stat"><b id="sAll">0</b><span>便ぜんぶ 枚</span></div>
+      <div class="stat"><b id="sBoxes">0</b><span>箱の数</span></div>
     </div>
-    <div class="done hide" id="done"></div>
 
     <div id="reader"></div>
     <div class="queue hide" id="queue"></div>
@@ -130,9 +129,8 @@
     </div>
 
     <div class="tabs">
-      <button data-f="todo" class="on">要確認</button>
-      <button data-f="all">全部</button>
-      <button data-f="ok">そろった</button>
+      <button data-f="box" class="on">この箱の中身</button>
+      <button data-f="all">便ぜんぶ</button>
     </div>
     <table><tbody id="list"></tbody></table>
   </section>
@@ -164,7 +162,8 @@
   var planBy = {};
   var server = {};         // スキャンタブに記録済みの数 {code:n}
   var history = [];        // 取り消し用（新しい順に末尾）
-  var filter = "todo";
+  var filter = "box";
+  var boxCodes = {};       // 箱ごと・品番ごとの枚数 {"54-1":{"6822":2}}
 
   var COOLDOWN = 1500;
   var GONE_MS = 600;
@@ -232,9 +231,7 @@
     var el = $("boxNow");
     if (!cfg.box) { el.className = "boxnow none"; el.innerHTML = "📦 まず箱のQRを読んでください<small>読むと、その便の予定が出ます</small>"; return; }
     if (!cfg.sub) { el.className = "boxnow none"; el.innerHTML = "箱のQRを読んでください<small>読むまでの商品は箱番号なし（まとまり " + esc(cfg.box) + "）で記録します</small>"; return; }
-    var n = boxes[cfg.sub] || 0;
-    queue.forEach(function(x){ if (x.box === cfg.sub) n++; });
-    for (var id in inflight) if (inflightBox[id] === cfg.sub) n++;
+    var n = sum(contents(cfg.sub));
     var others = Object.keys(boxes).filter(function(k){ return k !== cfg.sub && boxes[k]; }).sort()
       .map(function(k){ return k + "：" + boxes[k]; }).join("　");
     el.className = "boxnow";
@@ -242,52 +239,40 @@
   }
   var inflightBox = {};
 
+  // その箱に入れた品番ごとの枚数（記録済み＋未送信＋送信中）
+  function contents(b){
+    var o = {}, s = boxCodes[b] || {};
+    for (var k in s) o[k] = s[k];
+    queue.forEach(function(x){ if (x.box === b) o[x.code] = (o[x.code]||0) + 1; });
+    for (var id in inflight) if (inflightBox[id] === b) o[inflight[id]] = (o[inflight[id]]||0) + 1;
+    return o;
+  }
+  function sum(o){ var n = 0; for (var k in o) n += o[k]; return n; }
+
+  // 予定との照合はしない（2026-11-28 交併の決定）。どの箱に何を何枚入れたかだけを出す
   function render(){
     renderBox();
-    var c = counts();
-    var rows = [], totalPlan = 0, totalRead = 0, nShort = 0, nOver = 0;
-    plan.forEach(function(p){
-      var n = c[p.code] || 0, d = n - p.plan;
-      totalPlan += p.plan; totalRead += n;
-      var st = d === 0 ? "ok" : (d < 0 ? "short" : "over");
-      if (st === "short") nShort++;
-      if (st === "over") nOver++;
-      rows.push({ p:p, n:n, d:d, st:st });
-    });
-    for (var k in c) {
-      if (planBy[k] || !c[k]) continue;
-      totalRead += c[k]; nOver++;
-      rows.push({ p:{code:k, oya:"", opt:"この便（まとまり " + cfg.box + "）の予定にない番号", plan:0}, n:c[k], d:c[k], st:"extra" });
-    }
-    var rank = { extra:0, over:1, short:2, ok:3 };
+    var cur = curBox(), mine = cfg.box ? contents(cur) : {}, all = cfg.box ? counts() : {};
+    var names = {};
+    Object.keys(boxes).forEach(function(k){ if (boxes[k]) names[k] = 1; });
+    if (cfg.sub && sum(mine)) names[cfg.sub] = 1;
+    $("sBox").textContent = sum(mine);
+    $("sAll").textContent = sum(all);
+    $("sBoxes").textContent = Object.keys(names).length;
+
+    var src = filter === "all" ? all : mine, rows = [];
+    for (var k in src) if (src[k]) rows.push({ code:k, n:src[k], p:planBy[k] });
     rows.sort(function(a,b){
-      return (rank[a.st]-rank[b.st]) || String(a.p.oya).localeCompare(String(b.p.oya)) || String(a.p.code).localeCompare(String(b.p.code));
+      return String(a.p ? a.p.oya : "~").localeCompare(String(b.p ? b.p.oya : "~")) || String(a.code).localeCompare(String(b.code));
     });
-
-    $("sRead").textContent = totalRead;
-    $("sPlan").textContent = totalPlan;
-    $("sShort").textContent = nShort;
-    $("sOver").textContent = nOver;
-
-    var done = $("done");
-    if (plan.length && nShort === 0 && nOver === 0) {
-      done.textContent = "✅ 予定どおり " + totalPlan + " 枚そろいました（箱 " + cfg.box + "）";
-      done.classList.remove("hide");
-    } else done.classList.add("hide");
-
     var html = "";
     rows.forEach(function(r){
-      if (filter === "todo" && r.st === "ok") return;
-      if (filter === "ok" && r.st !== "ok") return;
-      var cls = r.st === "ok" ? "ok" : (r.st === "short" ? "warn" : "ng");
-      var tag = r.st === "ok" ? "OK" : (r.st === "short" ? ("あと " + (-r.d)) : (r.st === "extra" ? "予定外" : ("+" + r.d + " 多い")));
-      html += '<tr class="' + (r.st === "ok" ? "" : cls) + '"><td><b>' + esc(r.p.code) + '</b> ' + esc(r.p.oya)
-            + '<div class="sub">' + esc(r.p.opt) + '</div></td>'
-            + '<td class="n">' + r.n + ' / ' + r.p.plan + '</td>'
-            + '<td class="n ' + cls + '"><b>' + tag + '</b></td></tr>';
+      html += '<tr class="' + (r.p ? "" : "ng") + '"><td><b>' + esc(r.code) + '</b> ' + esc(r.p ? r.p.oya : "")
+            + '<div class="sub">' + esc(r.p ? r.p.opt : "この便にない番号") + '</div></td>'
+            + '<td class="n"><b>' + r.n + ' 枚</b></td></tr>';
     });
     if (!html) html = '<tr><td class="sub" style="text-align:center;padding:16px">'
-                    + (filter === "todo" ? "確認が必要な行はありません" : "まだありません") + '</td></tr>';
+                    + (cfg.box ? "まだ入れていません" : "箱のQRを読むと、ここに中身が出ます") + '</td></tr>';
     $("list").innerHTML = html;
   }
 
@@ -348,6 +333,7 @@
   function takeCounts(res, box){
     if (res && res.counts && batchOf(box) === cfg.box) server = res.counts;
     if (res && res.boxes && batchOf(box) === cfg.box) boxes = res.boxes;
+    if (res && res.boxCodes && batchOf(box) === cfg.box) boxCodes = res.boxCodes;
   }
   function loadPlan(){
     var url = ENDPOINT + (ENDPOINT.indexOf("?") < 0 ? "?" : "&")
@@ -358,6 +344,7 @@
       plan.forEach(function(p){ planBy[p.code] = p; });
       server = res.counts || {};
       boxes = res.boxes || {};
+      boxCodes = res.boxCodes || {};
       return res;
     });
   }
@@ -402,7 +389,7 @@
     var old = cfg.box, oldSub = cfg.sub;
     var back = function(){
       cfg.box = old; cfg.sub = oldSub;
-      if (old) loadPlan().then(render, function(){}); else { plan = []; planBy = {}; server = {}; boxes = {}; render(); }
+      if (old) loadPlan().then(render, function(){}); else { plan = []; planBy = {}; server = {}; boxes = {}; boxCodes = {}; render(); }
     };
     cfg.box = batch;
     loadPlan().then(function(){
@@ -432,28 +419,23 @@
     }
     code = String(Number(code));                 // 先頭の0をそろえる
     var p = planBy[code];
-    var before = counts()[code] || 0;
-    var item = { code: code, id: newId(), box: curBox() };
+    var cur = curBox();
+    var inBox = contents(cur)[code] || 0;
+    var item = { code: code, id: newId(), box: cur };
     inflight[item.id] = code; inflightBox[item.id] = item.box;
     history.push(item);
     if (history.length > 200) history.shift();
 
     if (!p) {
       beep("r");
-      holdScreen("r", "✕", code, "この便（まとまり " + cfg.box + "）の予定にない番号", "別の便の商品かも。箱から出して、交併さんに確認", 2500);
-    } else if (before + 1 > p.plan) {
-      beep("y");
-      holdScreen("y", "!", code, "予定より多い（" + (before + 1) + " / " + p.plan + "）",
-                 p.oya + "　" + p.opt + "　二度読みなら「1件取り消し」", 2500);
+      holdScreen("r", "✕", code, "この便（" + cfg.box + "）にない番号", "別の便の商品かも。箱から出して、交併さんに確認", 2500);
     } else {
       beep("g");
-      var rest = p.plan - before - 1;
-      holdScreen("g", "✓", code, (before + 1) + " / " + p.plan + (rest ? "　あと " + rest : "　そろった"),
-                 p.oya + "　" + p.opt);
+      holdScreen("g", "✓", code, "箱 " + cur + " に入れた（この箱で " + (inBox + 1) + " 枚目）", p.oya + "　" + p.opt);
     }
-    $("last").innerHTML = '<div class="code ' + (!p ? "ng" : (before + 1 > p.plan ? "warn" : "ok")) + '">'
-      + esc(code) + '　' + (p ? (before + 1) + " / " + p.plan : "予定外") + '</div>'
-      + '<div class="name">' + esc(p ? p.oya + "　" + p.opt : "この便の予定にない番号") + '</div>';
+    $("last").innerHTML = '<div class="code ' + (p ? "ok" : "ng") + '">'
+      + esc(code) + '　→ 箱 ' + esc(cur) + '</div>'
+      + '<div class="name">' + esc(p ? p.oya + "　" + p.opt : "この便にない番号") + '</div>';
     render();
 
     sendItems([item]).then(function(res){
