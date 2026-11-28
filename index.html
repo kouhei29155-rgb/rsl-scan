@@ -96,6 +96,597 @@
       <label>箱番号（「データ」タブの箱番号。箱QRを使うときは 54 だけ入れて、あとは箱のQRを読む）</label>
       <input id="box" type="text" inputmode="numeric" placeholder="例：63　／　63-1" autocomplete="off">
       <label>担当者名</label>
+      <select id="who">
+        <option value="">選んでください</option>
+        <option value="由美">由美</option>
+        <option value="加代">加代</option>
+        <option value="交併">交併</option>
+      </select>
+      <label>合言葉</label>
+      <input id="token" type="password" inputmode="numeric" placeholder="数字の合言葉" autocomplete="off">
+      <label>1枚読んでから次を受け付けるまでの待ち時間</label>
+      <select id="wait">
+        <option value="1000">1.0 秒</option>
+        <option value="1500" selected>1.5 秒（おすすめ）</option>
+        <option value="2000">2.0 秒</option>
+      </select>
+      <button id="go">予定を読み込んで開始</button>
+      <div class="msg info show">合言葉と担当者名はこの端末にだけ保存されます。次回からは箱番号を変えるだけです。</div>
+      <div class="msg" id="msg0"></div>
+    </div>
+  </section>
+
+  <!-- ── スキャン ───────────────────── -->
+  <section id="scan" class="hide">
+    <div class="boxnow none" id="boxNow">箱のQRを読んでください<small>読むまでの商品は箱番号なし（まとまり全体）で記録します</small></div>
+    <div class="stats">
+      <div class="stat"><b id="sRead">0</b><span>読取 / <span id="sPlan">0</span> 枚</span></div>
+      <div class="stat"><b id="sShort" class="warn">0</b><span>足りない 種類</span></div>
+      <div class="stat"><b id="sOver" class="ng">0</b><span>多い・予定外</span></div>
+    </div>
+    <div class="done hide" id="done"></div>
+
+    <div id="reader"></div>
+    <div class="queue hide" id="queue"></div>
+    <div class="msg" id="msg"></div>
+
+    <div class="last" id="last">
+      <div class="code">箱 <span id="boxLabel"></span>　読み取り待ち</div>
+      <div class="name">ラベルをカメラに向けてください</div>
+    </div>
+
+    <div class="row">
+      <input id="manual" type="text" inputmode="numeric" placeholder="読めない時は番号を入力">
+      <button class="sub small" id="manualGo" style="width:38%">追加</button>
+    </div>
+    <div class="row" style="margin-top:8px">
+      <button class="sub small" id="undo">1件取り消し</button>
+      <button class="sub small" id="pause">一時停止</button>
+      <button class="sub small" id="reload">最新にする</button>
+    </div>
+
+    <div class="tabs">
+      <button data-f="todo" class="on">要確認</button>
+      <button data-f="all">全部</button>
+      <button data-f="ok">そろった</button>
+    </div>
+    <table><tbody id="list"></tbody></table>
+
+    <button class="sub" id="reset" style="margin-top:16px">箱を変える（設定に戻る）</button>
+  </section>
+
+  <div class="foot">
+    願い株式会社 内部用<br>
+    読んだ番号は「RSL用バーコード作成ファイル」のスキャンタブに入ります
+  </div>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/html5-qrcode/2.3.8/html5-qrcode.min.js"></script>
+<script>
+(function(){
+  "use strict";
+
+  var ENDPOINT = "https://script.google.com/macros/s/AKfycbwe3yY1pT_QX-2WJiibkdjH-o-maFZd2RNnjXltvoZ2ck-KXCMtH21xLR-yDgZ7bEtN/exec";
+  // 試験用：?api= でローカルの模擬サーバーに向けられる（localhost だけ許す）
+  try {
+    var qa = new URLSearchParams(location.search).get("api");
+    if (qa && /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?\//.test(qa)) ENDPOINT = qa;
+  } catch(e){}
+
+  var LS = "venyvelm.scan.v1";
+  var $ = function(id){ return document.getElementById(id); };
+
+  var cfg = { who:"", token:"", box:"", sub:"", wait:1500 };   // box=納品のまとまり(54) / sub=実物の箱(54-1)
+  var boxes = {};          // 実物の箱ごとの枚数 {"54-1":12}
+  function batchOf(b){ return String(b).split("-")[0]; }
+  function curBox(){ return cfg.sub || cfg.box; }
+  var scanner = null, running = false, paused = false, userPaused = false;
+  var queue = [];          // 送れていない読み取り {code,id,box}
+  var inflight = {};       // 送信中 id -> code
+  var plan = [];           // [{code,sku,oya,opt,plan}]
+  var planBy = {};
+  var server = {};         // スキャンタブに記録済みの数 {code:n}
+  var history = [];        // 取り消し用（新しい順に末尾）
+  var filter = "todo";
+
+  var COOLDOWN = 1500;
+  var GONE_MS = 600;
+  var lastCode = "", cooldownUntil = 0, missStart = 0;
+
+  // ── 保存 ───────────────
+  try {
+    var saved = JSON.parse(localStorage.getItem(LS) || "{}");
+    cfg.who = saved.who || ""; cfg.token = saved.token || "";
+    cfg.box = saved.box || ""; cfg.wait = saved.wait || 1500;
+  } catch(e){}
+  try { queue = JSON.parse(localStorage.getItem(LS+".q") || "[]"); } catch(e){ queue = []; }
+  queue = queue.filter(function(x){ return x && typeof x === "object" && x.code; });
+  $("who").value = cfg.who; $("token").value = cfg.token;
+  $("box").value = cfg.box; $("wait").value = String(cfg.wait);
+
+  function saveCfg(){ try { localStorage.setItem(LS, JSON.stringify(cfg)); } catch(e){} }
+  function saveQueue(){
+    try { localStorage.setItem(LS+".q", JSON.stringify(queue)); } catch(e){}
+    var q = $("queue");
+    if (queue.length) {
+      q.textContent = "⏳ 未送信 " + queue.length + " 件 — 開いたままにすれば自動で送ります（15秒ごと）";
+      q.classList.remove("hide");
+    } else { q.textContent = ""; q.classList.add("hide"); }
+  }
+  function msg(text, kind, id){
+    var m = $(id || "msg");
+    if (!text) { m.classList.remove("show"); return; }
+    m.textContent = text;
+    m.className = "msg show " + (kind || "info");
+  }
+  function esc(s){
+    return String(s == null ? "" : s).replace(/[&<>"]/g, function(c){
+      return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c];
+    });
+  }
+  var ERR = {
+    bad_token: "合言葉が違います。設定に戻って入れ直してください。",
+    closed: "スキャンタブの「スマホ受付」が OFF です。交併さんに ON にしてもらってください。",
+    rate_limit: "受付の上限に達しました。しばらく待ってください。",
+    bad_box: "箱番号は数字で入れてください。"
+  };
+
+  // ── 数 ──────────────────
+  function pendingCounts(){
+    var p = {};
+    queue.forEach(function(x){ if (batchOf(x.box) === cfg.box) p[x.code] = (p[x.code]||0) + 1; });
+    for (var id in inflight) { var c = inflight[id]; p[c] = (p[c]||0) + 1; }
+    return p;
+  }
+  function counts(){
+    var p = pendingCounts(), out = {};
+    for (var k in server) out[k] = server[k];
+    for (var k2 in p) out[k2] = (out[k2]||0) + p[k2];
+    return out;
+  }
+
+  // ── 表 ──────────────────
+  function renderBox(){
+    var el = $("boxNow");
+    if (!cfg.sub) { el.className = "boxnow none"; el.innerHTML = "箱のQRを読んでください<small>読むまでの商品は箱番号なし（まとまり " + esc(cfg.box) + "）で記録します</small>"; return; }
+    var n = boxes[cfg.sub] || 0;
+    queue.forEach(function(x){ if (x.box === cfg.sub) n++; });
+    for (var id in inflight) if (inflightBox[id] === cfg.sub) n++;
+    var others = Object.keys(boxes).filter(function(k){ return k !== cfg.sub && boxes[k]; }).sort()
+      .map(function(k){ return k + "：" + boxes[k]; }).join("　");
+    el.className = "boxnow";
+    el.innerHTML = "📦 箱 " + esc(cfg.sub) + "　" + n + " 枚<small>" + (others ? "ほかの箱　" + esc(others) : "このまとまりの最初の箱") + "</small>";
+  }
+  var inflightBox = {};
+
+  function render(){
+    renderBox();
+    var c = counts();
+    var rows = [], totalPlan = 0, totalRead = 0, nShort = 0, nOver = 0;
+    plan.forEach(function(p){
+      var n = c[p.code] || 0, d = n - p.plan;
+      totalPlan += p.plan; totalRead += n;
+      var st = d === 0 ? "ok" : (d < 0 ? "short" : "over");
+      if (st === "short") nShort++;
+      if (st === "over") nOver++;
+      rows.push({ p:p, n:n, d:d, st:st });
+    });
+    for (var k in c) {
+      if (planBy[k] || !c[k]) continue;
+      totalRead += c[k]; nOver++;
+      rows.push({ p:{code:k, oya:"", opt:"この便（まとまり " + cfg.box + "）の予定にない番号", plan:0}, n:c[k], d:c[k], st:"extra" });
+    }
+    var rank = { extra:0, over:1, short:2, ok:3 };
+    rows.sort(function(a,b){
+      return (rank[a.st]-rank[b.st]) || String(a.p.oya).localeCompare(String(b.p.oya)) || String(a.p.code).localeCompare(String(b.p.code));
+    });
+
+    $("sRead").textContent = totalRead;
+    $("sPlan").textContent = totalPlan;
+    $("sShort").textContent = nShort;
+    $("sOver").textContent = nOver;
+
+    var done = $("done");
+    if (plan.length && nShort === 0 && nOver === 0) {
+      done.textContent = "✅ 予定どおり " + totalPlan + " 枚そろいました（箱 " + cfg.box + "）";
+      done.classList.remove("hide");
+    } else done.classList.add("hide");
+
+    var html = "";
+    rows.forEach(function(r){
+      if (filter === "todo" && r.st === "ok") return;
+      if (filter === "ok" && r.st !== "ok") return;
+      var cls = r.st === "ok" ? "ok" : (r.st === "short" ? "warn" : "ng");
+      var tag = r.st === "ok" ? "OK" : (r.st === "short" ? ("あと " + (-r.d)) : (r.st === "extra" ? "予定外" : ("+" + r.d + " 多い")));
+      html += '<tr class="' + (r.st === "ok" ? "" : cls) + '"><td><b>' + esc(r.p.code) + '</b> ' + esc(r.p.oya)
+            + '<div class="sub">' + esc(r.p.opt) + '</div></td>'
+            + '<td class="n">' + r.n + ' / ' + r.p.plan + '</td>'
+            + '<td class="n ' + cls + '"><b>' + tag + '</b></td></tr>';
+    });
+    if (!html) html = '<tr><td class="sub" style="text-align:center;padding:16px">'
+                    + (filter === "todo" ? "確認が必要な行はありません" : "まだありません") + '</td></tr>';
+    $("list").innerHTML = html;
+  }
+
+  // ── 音 ──────────────────
+  var actx = null;
+  function beep(kind){
+    try {
+      if (actx) {
+        if (actx.state === "suspended") actx.resume();
+        var o = actx.createOscillator(), g = actx.createGain();
+        o.connect(g); g.connect(actx.destination);
+        o.frequency.value = kind === "g" ? 1180 : (kind === "y" ? 660 : 320);
+        var len = kind === "g" ? 0.1 : 0.3;
+        g.gain.setValueAtTime(0.001, actx.currentTime);
+        g.gain.exponentialRampToValueAtTime(0.25, actx.currentTime + 0.01);
+        g.gain.exponentialRampToValueAtTime(0.001, actx.currentTime + len);
+        o.start(); o.stop(actx.currentTime + len + 0.01);
+      }
+    } catch(e){}
+    try { navigator.vibrate && navigator.vibrate(kind === "g" ? 30 : [80,60,80]); } catch(e){}
+  }
+
+  // ── 全画面表示＋カメラ停止（この間は読まない） ──
+  function holdScreen(kind, mark, t1, t2, t3, ms){
+    var f = $("flash"), wait = ms || COOLDOWN;
+    f.querySelector(".big").textContent = mark;
+    f.querySelector(".t1").textContent = t1 || "";
+    f.querySelector(".t2").textContent = t2 || "";
+    f.querySelector(".t3").textContent = t3 || "";
+    f.className = "on " + kind;
+    var bar = $("cbar");
+    bar.style.transition = "none"; bar.style.width = "100%";
+    setTimeout(function(){ bar.style.transition = "width " + wait + "ms linear"; bar.style.width = "0%"; }, 20);
+    cooldownUntil = Date.now() + wait;
+    try { if (scanner && running && !paused) { scanner.pause(true); paused = true; } } catch(e){}
+    setTimeout(function(){
+      f.className = "";
+      try { if (scanner && paused && !userPaused) { scanner.resume(); paused = false; } } catch(e){}
+      missStart = 0;
+    }, wait);
+  }
+
+  // ── 通信 ────────────────
+  function newId(){ return Date.now().toString(36) + Math.random().toString(36).slice(2,8); }
+
+  function post(body){
+    return fetch(ENDPOINT, {
+      method: "POST",
+      headers: { "Content-Type": "text/plain;charset=utf-8" },
+      body: JSON.stringify(body)
+    }).then(function(r){ return r.json(); });
+  }
+  function sendItems(items){
+    return post({ t: cfg.token, who: cfg.who, box: items[0].box,
+                  codes: items.map(function(x){ return x.code; }),
+                  ids: items.map(function(x){ return x.id; }) });
+  }
+  function takeCounts(res, box){
+    if (res && res.counts && batchOf(box) === cfg.box) server = res.counts;
+    if (res && res.boxes && batchOf(box) === cfg.box) boxes = res.boxes;
+  }
+  function loadPlan(){
+    var url = ENDPOINT + (ENDPOINT.indexOf("?") < 0 ? "?" : "&")
+            + "a=plan&box=" + encodeURIComponent(cfg.box) + "&t=" + encodeURIComponent(cfg.token);
+    return fetch(url).then(function(r){ return r.json(); }).then(function(res){
+      if (!res || !res.ok) throw new Error((res && res.error) || "ng");
+      plan = res.plan || []; planBy = {};
+      plan.forEach(function(p){ planBy[p.code] = p; });
+      server = res.counts || {};
+      boxes = res.boxes || {};
+      return res;
+    });
+  }
+
+  function flushQueue(){
+    if (!queue.length) return;
+    var box = queue[0].box;
+    var batch = queue.filter(function(x){ return x.box === box; }).slice(0, 30);
+    sendItems(batch).then(function(res){
+      if (res && res.ok) {
+        var ids = {}; batch.forEach(function(x){ ids[x.id] = 1; });
+        queue = queue.filter(function(x){ return !ids[x.id]; });
+        saveQueue(); takeCounts(res, box); msg(""); render();
+      } else if (res && ERR[res.error]) msg(ERR[res.error], "err");
+    }).catch(function(){});
+  }
+
+  // ── 読み取り ────────────
+  function onMiss(){ if (missStart === 0) missStart = Date.now(); }
+
+  function onRead(code){
+    var now = Date.now();
+    var gone = (missStart !== 0) && (now - missStart >= GONE_MS);
+    missStart = 0;
+    if (now < cooldownUntil) return;
+    if (code === lastCode && !gone) return;     // 同じラベルを見続けている
+    lastCode = code;
+    accept(code);
+  }
+
+  // 箱のQR（BOX-54-1）を読んだら、その箱に切り替える。ほかの便のまとまりなら予定も読み直す
+  function switchBox(batch, sub){
+    if (sub === cfg.sub) { beep("g"); holdScreen("b", "📦", "箱 " + sub, "この箱のままです", "", 1200); return; }
+    var go = function(){
+      cfg.sub = sub; saveCfg();
+      var bl = $("boxLabel"); if (bl) bl.textContent = sub;   // 1枚読むと last の中身ごと置き換わるので無いこともある
+      beep("g");
+      holdScreen("b", "📦", "箱 " + sub, "ここから読む商品はこの箱に入ります", "", 1500);
+      render();
+    };
+    if (batch === cfg.box) { go(); return; }
+    var old = cfg.box;
+    cfg.box = batch;
+    loadPlan().then(function(){
+      if (!plan.length) { cfg.box = old; loadPlan().then(render); beep("r");
+        holdScreen("r", "✕", "箱 " + sub, "まとまり " + batch + " の予定がデータタブにありません", "箱のQRを確かめてください", 2500); return; }
+      go(); msg("まとまり " + batch + " の予定に切り替えました", "info");
+    }).catch(function(e){ console.error("switchBox", e); cfg.box = old; msg(ERR[e.message] || "予定を読み込めませんでした", "err"); });
+  }
+
+  function accept(raw){
+    var bq = String(raw).trim().match(/^BOX-([0-9]{1,4})-([0-9]{1,3})$/i);
+    if (bq) { var b = String(Number(bq[1])); switchBox(b, b + "-" + Number(bq[2])); return; }
+    var code = String(raw).replace(/^\*|\*$/g, "").trim();   // CODE39の * が付いて来ても外す
+    if (!/^[0-9]{1,5}$/.test(code)) {
+      beep("r");
+      holdScreen("r", "!", "読めない番号", code, "RSL用バーコード（数字）ではありません。ラベルを確かめてください", 2500);
+      return;
+    }
+    code = String(Number(code));                 // 先頭の0をそろえる
+    var p = planBy[code];
+    var before = counts()[code] || 0;
+    var item = { code: code, id: newId(), box: curBox() };
+    inflight[item.id] = code; inflightBox[item.id] = item.box;
+    history.push(item);
+    if (history.length > 200) history.shift();
+
+    if (!p) {
+      beep("r");
+      holdScreen("r", "✕", code, "この便（まとまり " + cfg.box + "）の予定にない番号", "別の便の商品かも。箱から出して、交併さんに確認", 2500);
+    } else if (before + 1 > p.plan) {
+      beep("y");
+      holdScreen("y", "!", code, "予定より多い（" + (before + 1) + " / " + p.plan + "）",
+                 p.oya + "　" + p.opt + "　二度読みなら「1件取り消し」", 2500);
+    } else {
+      beep("g");
+      var rest = p.plan - before - 1;
+      holdScreen("g", "✓", code, (before + 1) + " / " + p.plan + (rest ? "　あと " + rest : "　そろった"),
+                 p.oya + "　" + p.opt);
+    }
+    $("last").innerHTML = '<div class="code ' + (!p ? "ng" : (before + 1 > p.plan ? "warn" : "ok")) + '">'
+      + esc(code) + '　' + (p ? (before + 1) + " / " + p.plan : "予定外") + '</div>'
+      + '<div class="name">' + esc(p ? p.oya + "　" + p.opt : "この便の予定にない番号") + '</div>';
+    render();
+
+    sendItems([item]).then(function(res){
+      delete inflight[item.id]; delete inflightBox[item.id];
+      if (!res || !res.ok) {
+        var e = res && res.error;
+        if (ERR[e]) { queue.push(item); saveQueue(); msg(ERR[e], "err"); render(); return; }
+        throw new Error(e || "ng");
+      }
+      takeCounts(res, item.box); msg(""); render(); flushQueue();
+    }).catch(function(){
+      delete inflight[item.id]; delete inflightBox[item.id];
+      queue.push(item); saveQueue(); render();
+      msg("電波が届かず送れませんでした。端末に保存したので、電波が戻れば自動で送ります。", "err");
+    });
+  }
+
+  // ── 取り消し ────────────
+  function undoLast(){
+    var item = history.pop();
+    if (!item) { msg("取り消せる読み取りがありません。", "info"); return; }
+    if (!confirm(item.code + " を1件取り消します。よいですか？")) { history.push(item); return; }
+    var qi = -1;
+    queue.forEach(function(x, i){ if (x.id === item.id) qi = i; });
+    if (qi >= 0) { queue.splice(qi, 1); saveQueue(); render(); msg(item.code + " を取り消しました（未送信分）", "info"); return; }
+    post({ t: cfg.token, who: cfg.who, a: "undo", box: item.box, code: item.code }).then(function(res){
+      if (res && res.ok) { takeCounts(res, item.box); render(); msg(item.code + " を1件取り消しました", "info"); }
+      else { history.push(item); msg((res && ERR[res.error]) || "取り消せませんでした（" + ((res && res.error) || "?") + "）", "err"); }
+    }).catch(function(){ history.push(item); msg("電波が届かず取り消せませんでした。もう一度押してください。", "err"); });
+  }
+
+  // ── カメラ ──────────────
+  function start(){
+    if (typeof Html5Qrcode === "undefined") { msg("読み取り部品を読み込めませんでした。電波を確かめて開き直してください。", "err"); return; }
+    var F = Html5QrcodeSupportedFormats;
+    scanner = new Html5Qrcode("reader", {
+      formatsToSupport: [F.QR_CODE, F.CODE_39, F.CODE_128, F.CODE_93, F.ITF, F.CODABAR, F.EAN_13, F.EAN_8],
+      verbose: false
+    });
+    var conf = { fps: 12, qrbox: function(w,h){
+      var s = Math.floor(Math.min(w,h)*0.85);
+      return { width:s, height:Math.floor(s*0.5) };
+    }};
+    scanner.start({ facingMode: "environment" }, conf,
+      function(text){ onRead(String(text).trim()); },
+      function(){ onMiss(); })
+      .then(function(){ running = true; })
+      .catch(function(err){
+        msg("カメラを開けませんでした：" + err + "　ブラウザのカメラ許可を確かめてください。番号の手入力は使えます。", "err");
+      });
+  }
+  function stopCam(){
+    if (scanner) { try { scanner.stop(); } catch(e){} }
+    running = false; paused = false; userPaused = false;
+  }
+
+  // ── 画面 ────────────────
+  $("go").addEventListener("click", function(){
+    cfg.who = $("who").value.trim();
+    cfg.token = $("token").value.trim();
+    var bin = String($("box").value.trim()).replace(/^0+/, "").replace(/[ー－―]/g, "-");
+    var bm = bin.match(/^([0-9]{1,4})(?:-([0-9]{1,3}))?$/);
+    cfg.wait = Number($("wait").value) || 1500;
+    if (!bm) { msg("箱番号は 54 か 54-1 の形で入れてください", "err", "msg0"); return; }
+    cfg.box = bm[1]; cfg.sub = bm[2] ? bm[1] + "-" + Number(bm[2]) : "";
+    if (!cfg.who) { msg("担当者名を選んでください", "err", "msg0"); return; }
+    if (!cfg.token) { msg("合言葉を入れてください", "err", "msg0"); return; }
+    COOLDOWN = cfg.wait; saveCfg();
+
+    // iPhoneは画面を触った瞬間でないと音を出せないので、ここで起こす
+    try {
+      actx = new (window.AudioContext || window.webkitAudioContext)();
+      var o = actx.createOscillator(), g = actx.createGain();
+      o.connect(g); g.connect(actx.destination); g.gain.value = 0.0001; o.start(); o.stop(actx.currentTime + 0.02);
+    } catch(e){}
+
+    $("go").disabled = true; $("go").textContent = "予定を読み込み中…";
+    msg("", "", "msg0");
+    loadPlan().then(function(){
+      if (!plan.length) { msg("箱 " + cfg.box + " の予定がデータタブにありません。箱番号を確かめてください。", "err", "msg0"); return; }
+      history = [];
+      $("boxLabel").textContent = curBox();
+      $("setup").classList.add("hide");
+      $("scan").classList.remove("hide");
+      saveQueue(); render(); start(); flushQueue();
+    }).catch(function(e){
+      msg(ERR[e.message] || ("予定を読み込めませんでした（" + e.message + "）"), "err", "msg0");
+    }).then(function(){ $("go").disabled = false; $("go").textContent = "予定を読み込んで開始"; });
+  });
+
+  $("manualGo").addEventListener("click", function(){
+    var v = $("manual").value.trim();
+    if (!v) return;
+    $("manual").value = "";
+    accept(v);
+  });
+  $("manual").addEventListener("keydown", function(e){ if (e.key === "Enter") $("manualGo").click(); });
+  $("undo").addEventListener("click", undoLast);
+  $("reload").addEventListener("click", function(){
+    loadPlan().then(function(){ render(); msg("最新にしました（ほかの端末で読んだ分も入っています）", "info"); })
+      .catch(function(e){ msg(ERR[e.message] || "読み込めませんでした", "err"); });
+  });
+  $("pause").addEventListener("click", function(){
+    if (!scanner) return;
+    if (!userPaused) { try { scanner.pause(true); } catch(e){} paused = true; userPaused = true; $("pause").textContent = "再開"; }
+    else { try { scanner.resume(); } catch(e){} paused = false; userPaused = false; $("pause").textContent = "一時停止"; }
+  });
+  Array.prototype.forEach.call(document.querySelectorAll(".tabs button"), function(b){
+    b.addEventListener("click", function(){
+      filter = b.getAttribute("data-f");
+      Array.prototype.forEach.call(document.querySelectorAll(".tabs button"), function(x){ x.classList.toggle("on", x === b); });
+      render();
+    });
+  });
+  $("reset").addEventListener("click", function(){
+    stopCam();
+    $("scan").classList.add("hide");
+    $("setup").classList.remove("hide");
+  });
+
+  window.addEventListener("online", flushQueue);
+  document.addEventListener("visibilitychange", function(){ if (!document.hidden) flushQueue(); });
+  setInterval(function(){ if (queue.length) flushQueue(); }, 15000);
+  saveQueue();
+
+  // 試験用の入口（模擬サーバーでの動作確認に使う）
+  window.__scanTest = { accept: accept, counts: counts, plan: function(){ return plan; } };
+})();
+</script>
+</body>
+</html>
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#1f2937">
+<title>RSL納品 バーコード照合</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><text y='14' font-size='14'>📦</text></svg>">
+<style>
+  :root{
+    --bg:#111827; --panel:#1f2937; --line:#374151; --fg:#f9fafb; --muted:#9ca3af;
+    --ok:#34d399; --warn:#fbbf24; --ng:#f87171; --accent:#8ac349;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;padding:0;background:var(--bg);color:var(--fg);
+    font-family:-apple-system,BlinkMacSystemFont,"Hiragino Sans","Noto Sans JP",sans-serif;
+    -webkit-text-size-adjust:100%}
+  body{padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)}
+  .wrap{max-width:560px;margin:0 auto;padding:12px 16px}
+  h1{font-size:17px;margin:4px 0 12px;font-weight:700}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px;margin-bottom:12px}
+  label{display:block;font-size:13px;color:var(--muted);margin:10px 0 4px}
+  input,select{width:100%;padding:13px;font-size:17px;border-radius:9px;border:1px solid var(--line);
+    background:#0b1220;color:var(--fg)}
+  button{width:100%;padding:15px;font-size:17px;font-weight:700;border:0;border-radius:11px;
+    background:var(--accent);color:#0b1220;margin-top:12px}
+  button.sub{background:#374151;color:var(--fg)}
+  button.small{padding:11px;font-size:15px}
+  .row{display:flex;gap:8px}
+  .row>button,.row>input{margin-top:0}
+  #reader{width:100%;border-radius:12px;overflow:hidden;background:#000;min-height:200px}
+  #reader video{width:100%!important;height:auto!important;display:block}
+  .stats{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:0 0 10px}
+  .stat{background:var(--panel);border:1px solid var(--line);border-radius:11px;padding:10px 6px;text-align:center}
+  .stat b{display:block;font-size:24px;line-height:1.15}
+  .stat span{font-size:11px;color:var(--muted)}
+  .done{background:#064e3b;border:1px solid var(--ok);color:#d1fae5;border-radius:11px;padding:12px;
+    font-weight:700;text-align:center;margin-bottom:10px;font-size:16px}
+  .last{background:var(--panel);border:1px solid var(--line);border-left:5px solid var(--accent);
+    border-radius:11px;padding:12px;margin:10px 0;min-height:60px}
+  .last .code{font-size:20px;font-weight:700}
+  .last .name{font-size:13px;color:var(--muted);margin-top:3px;word-break:break-all}
+  .tabs{display:flex;gap:6px;margin:12px 0 6px}
+  .tabs button{margin:0;padding:9px 4px;font-size:13px;background:#374151;color:var(--fg)}
+  .tabs button.on{background:var(--accent);color:#0b1220}
+  table{width:100%;border-collapse:collapse;font-size:13px}
+  td{padding:8px 4px;border-bottom:1px solid var(--line);vertical-align:top}
+  td.n{text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums}
+  td .sub{font-size:11px;color:var(--muted);word-break:break-all}
+  .ok{color:var(--ok)} .warn{color:var(--warn)} .ng{color:var(--ng)}
+  tr.ng td{background:rgba(248,113,113,.08)}
+  tr.warn td{background:rgba(251,191,36,.07)}
+  .msg{font-size:13px;padding:10px;border-radius:9px;margin-top:10px;display:none}
+  .msg.show{display:block}
+  .msg.err{background:#3f1d1d;color:#fecaca}
+  .msg.info{background:#1e293b;color:#cbd5e1}
+  .hide{display:none!important}
+  .foot{font-size:11px;color:var(--muted);text-align:center;padding:8px 0 20px;line-height:1.6}
+  .queue{font-size:12px;color:var(--warn);margin-top:6px}
+
+  /* 読み取った瞬間の全画面表示。この間はカメラを止めているので二度読みしない */
+  #flash{position:fixed;inset:0;z-index:9999;display:none;align-items:center;justify-content:center;
+    flex-direction:column;pointer-events:none;font-weight:800;color:#06210f;text-align:center;padding:20px}
+  #flash.on{display:flex}
+  #flash .big{font-size:64px;line-height:1}
+  #flash .t1{font-size:40px;margin-top:6px;letter-spacing:1px}
+  #flash .t2{font-size:18px;margin-top:8px;font-weight:700;word-break:break-all}
+  #flash .t3{font-size:14px;margin-top:12px;font-weight:600;opacity:.85;word-break:break-all}
+  #flash.g{background:rgba(52,211,153,.96)}
+  #flash.y{background:rgba(251,191,36,.97);color:#2a1a00}
+  #flash.r{background:rgba(248,113,113,.97);color:#2a0707}
+  #flash.b{background:rgba(96,165,250,.97);color:#04122b}
+  .boxnow{font-size:26px;font-weight:800;text-align:center;padding:10px;border-radius:12px;background:#dbeafe;color:#0b2a66;margin-bottom:10px}
+  .boxnow.none{background:#fee2e2;color:#7f1d1d;font-size:18px}
+  .boxnow small{display:block;font-size:13px;font-weight:600;margin-top:2px}
+  #cwrap{position:absolute;left:0;right:0;bottom:0;height:8px;background:rgba(0,0,0,.15)}
+  #cbar{height:100%;width:100%;background:rgba(0,0,0,.45)}
+</style>
+</head>
+<body>
+
+<div id="flash">
+  <div class="big">✓</div>
+  <div class="t1"></div>
+  <div class="t2"></div>
+  <div class="t3"></div>
+  <div id="cwrap"><div id="cbar"></div></div>
+</div>
+
+<div class="wrap">
+
+  <!-- ── 設定 ───────────────────────── -->
+  <section id="setup">
+    <h1>📦 RSL納品 バーコード照合</h1>
+    <div class="card">
+      <label>箱番号（「データ」タブの箱番号。箱QRを使うときは 54 だけ入れて、あとは箱のQRを読む）</label>
+      <input id="box" type="text" inputmode="numeric" placeholder="例：63　／　63-1" autocomplete="off">
+      <label>担当者名</label>
       <input id="who" type="text" placeholder="例：由美" autocomplete="off">
       <label>合言葉</label>
       <input id="token" type="password" placeholder="交併さんから渡された文字列" autocomplete="off">
