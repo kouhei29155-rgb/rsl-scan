@@ -310,6 +310,8 @@
     if (queue.some(function(x){ return x.box === box; }) || Object.keys(inflight).length || undoQ.length) {
       msg("まだ送っている途中の読み取りがあります。数秒待ってから、もう一度押してください。", "err"); return;
     }
+    var kp = act === "close" ? keepIn(box) : [];
+    if (kp.length) { beep("r"); alert("家に保管する商品が入っています。\n箱から出して、一覧を左にずらして「1枚消す」を押してください。\n\n" + kp.join("\n")); return; }
     if (act === "close" && !confirm("箱 " + box + " を閉じます。\n\n枚数：" + n + " 枚\n箱のサイズ：" + sel.size + " サイズ\n同梱チラシ：" + sel.flyer
         + "\n\n閉じた箱には入れられません。送ってよい箱として扱います。")) return;
     if (act === "reopen" && !confirm("箱 " + box + " を開け直します。よいですか？\n（箱のサイズと同梱チラシは、閉じ直すときに選び直します）")) return;
@@ -339,6 +341,12 @@
     undoQ.forEach(function(x){ if (x.box === b && o[x.code]) o[x.code]--; });
     return o;
   }
+  // その箱に入っている「家に保管」の物
+  function keepIn(b){
+    var o = contents(b), L = [];
+    for (var k in o) if (o[k] > 0 && planBy[k] && planBy[k].keep) L.push(planBy[k].oya + "　" + planBy[k].opt + "　" + o[k] + " 枚（" + planBy[k].keep + " から発送）");
+    return L;
+  }
   function sum(o){ var n = 0; for (var k in o) n += o[k]; return n; }
 
   // 予定との照合はしない（2026-11-28 交併の決定）。どの箱に何を何枚入れたかだけを出す
@@ -363,7 +371,8 @@
       html += '<div class="sw' + (r.p ? "" : " ng") + '" data-code="' + esc(r.code) + '">'
             + (canDel ? '<button class="del" data-del="' + esc(r.code) + '">1枚消す</button>' : '')
             + '<div class="fg"><div><b>' + esc(r.code) + '</b> ' + esc(r.p ? r.p.oya : "")
-            + '<div class="sub">' + esc(r.p ? r.p.opt : "この便にない番号") + '</div></div>'
+            + '<div class="sub">' + esc(r.p ? r.p.opt : "この便にない番号") + '</div>'
+            + (r.p && r.p.keep ? '<div class="sub" style="color:#c62828;font-weight:700">🏠 家に保管（' + esc(r.p.keep) + ' から発送）→ 箱から出す</div>' : '') + '</div>'
             + '<div class="cnt">' + r.n + ' 枚</div></div></div>';
     });
     if (!html) html = '<div class="sub" style="text-align:center;padding:16px;color:var(--muted)">'
@@ -557,6 +566,13 @@
     code = String(Number(code));                 // 先頭の0をそろえる
     var p = planBy[code];
     var cur = curBox();
+    if (p && p.keep) {                            // 季節がまだ先の新商品（2026-12-17 交併）。箱には数えない
+      beep("r");
+      holdScreen("r", "🏠", "家に保管", p.keep + " から発送", "箱に入れないでください（数えていません）　" + p.oya + "　" + p.opt, 3500);
+      $("last").innerHTML = '<div class="code ng">🏠 ' + esc(code) + '　家に保管（' + esc(p.keep) + ' から発送）</div>'
+        + '<div class="name">' + esc(p.oya + "　" + p.opt) + '　※箱に数えていません</div>';
+      return;
+    }
     var inBox = contents(cur)[code] || 0;
     var item = { code: code, id: newId(), box: cur };
     inflight[item.id] = code; inflightBox[item.id] = item.box;
